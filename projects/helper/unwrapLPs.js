@@ -8,11 +8,11 @@ const { getChainTransform, getFixBalances } = require('./portedTokens')
 const { getUniqueAddresses, normalizeAddress } = require('./tokenMapping')
 const { isLP, log, sliceIntoChunks, isICHIVaultToken, createIncrementArray, sleep } = require('./utils')
 const { sumArtBlocks, whitelistedNFTs, } = require('./nft')
-const wildCreditABI = require('../wildcredit/abi.json');
+const uniV3ABI = require('./abis/uniV3.json');
 const slipstreamNftABI = require('../arcadia-finance-v2/slipstreamNftABI.json');
 const { covalentGetTokens, } = require("./token");
 const SOLIDLY_VE_NFT_ABI = require('./abis/solidlyVeNft.json');
-const { tickToPrice } = require('./utils/tick');
+const { tickToPrice, getSqrtPriceX96AtTick } = require('./utils/tick');
 const { queryAllium } = require('./allium');
 const { cachedGraphQuery } = require('./cache');
 
@@ -102,6 +102,9 @@ async function unwrapUniswapV4NFTs({ balances = {}, api, owner, nftAddress, stat
       case 'bsc': stateViewer = '0xd13Dd3D6E93f276FAfc9Db9E6BB47C1180aeE0c4'; break;
       case 'unichain': stateViewer = '0x86e8631A016F9068C3f085fAF484Ee3F5fDee8f2'; break;
       case 'base': stateViewer = '0xA3c0c9b65baD0b08107Aa264b0f3dB444b867A71'; break;
+      case 'monad': stateViewer = '0x77395f3b2e73ae90843717371294fa97cc419d64'; break;
+      case 'robinhood': stateViewer = '0xf3334192d15450cdd385c8b70e03f9a6bd9e673b'; break;
+      case 'arc': stateViewer = '0xF3334192D15450CdD385c8B70e03f9A6bD9E673b'; break;
       default: throw new Error('missing default uniswap state viewer address chain: ' + chain)
     }
 
@@ -113,6 +116,9 @@ async function unwrapUniswapV4NFTs({ balances = {}, api, owner, nftAddress, stat
       case 'bsc': nftAddress = '0x7A4a5c919aE2541AeD11041A1AEeE68f1287f95b'; break;
       case 'unichain': nftAddress = '0x4529A01c7A0410167c5740C487A8DE60232617bf'; break;
       case 'base': nftAddress = '0x7C5f5A4bBd8fD63184577525326123B519429bDc'; break;
+      case 'monad': nftAddress = '0x5b7ec4a94ff9bedb700fb82ab09d5846972f4016'; break;
+      case 'robinhood': nftAddress = '0x58daec3116aae6d93017baaea7749052e8a04fa7'; break;
+      case 'arc': nftAddress = '0x6049c9a0e26405C0985f9E3685C87d0aE917f82B'; break;
       default: throw new Error('missing default uniswap nft address chain: ' + chain)
     }
 
@@ -135,13 +141,14 @@ async function unwrapUniswapV4NFTs({ balances = {}, api, owner, nftAddress, stat
     if (uniV4PositionCallCount > 51) throw new Error('too many uniswap v4 position calls, find some other solution or remove caching, or batch owners')
 
     const defaultGraphEndpoints = {
-      ethereum: 'AdA6Ax3jtct69NnXfxNjWtPTe9gMtSEZx2tTQcT4VHu',
+      ethereum: 'DiYPVdygkfjDWhbxGSqAQxwBKmfKnkWQojqeM2rkLb3G',
       base: '6UjxSFHTUa98Y4Uh4Tb6suPVyYxgPHpPEPfmFNihzTHp',
       unichain: 'Bd8UnJU8jCRJKVjcW16GHM3FNdfwTojmWb3QwSAmv8Uc',
       bsc: '7JTFXJdejseGj6cnTo3V3SNu2AkWyXpGieZm5NL2eYAA',
       arbitrum: '655x11nEGRudi5Nh4attV1uMt2YnyFRMaSKRM5QndXLK',
       polygon: '2UKncUpdgZeJVyh6Dv8ai2fTL2MQnig8ySh7YkYcHCsL',
       optimism: '3Tn7Y1NJAr4ySKm7KFu1dwvH2WM3mHJnXzXAxQsdBDvW',
+      monad: '6CQtx9W4b9Kn9cjznXJNLeTvLV1hbpxkaJZkbyXirJuz',
     }
 
     let endpoint = commonConfig.uniV4ExtraConfig.subgraph ?? defaultGraphEndpoints[chain]
@@ -153,7 +160,7 @@ async function unwrapUniswapV4NFTs({ balances = {}, api, owner, nftAddress, stat
               owner_in: ["${owner.toLowerCase()}"]
             }) {    id      }}`
     const data = await cachedGraphQuery(`uni-v4-positions/${chain}-${owner}`, endpoint, query, { fetchById: true, })
-    const positionIds = data.map(i => i.id)
+    const positionIds = Array.isArray(data) ? data.map(i => i.id) : []
     const verifiedPositionIds = []
 
 
@@ -217,8 +224,10 @@ async function unwrapUniswapV4NFT({ balances, nftAddress, stateViewer, api, blac
     calls: poolInfos,
   });
 
+  // value positions from sqrtPriceX96, not tick: a swap that stops exactly on a tick boundary moving down reports
+  // tick = boundary - 1 while the price sits on the boundary, which would count a full tick of liquidity that isn't there
   slot0.forEach((slot, i) => {
-    lpInfoArray[i].tick = slot.tick;
+    lpInfoArray[i].sqrtPrice = Number(slot.sqrtPriceX96) / 2 ** 96;
   });
 
   positions.map(addV4PositionBalances)
@@ -278,19 +287,17 @@ async function unwrapUniswapV4NFT({ balances, nftAddress, stateViewer, api, blac
     const liquidity = position.liquidity
     const bottomTick = +position.tickLower
     const topTick = +position.tickUpper
-    const tick = +lpInfo[getKey(position)].tick
-    const sa = tickToPrice(bottomTick / 2)
-    const sb = tickToPrice(topTick / 2)
+    const sp = lpInfo[getKey(position)].sqrtPrice
+    // exact edges: 1.0001 ** (tick / 2) drifts ~1e-12 from TickMath, which misvalues positions priced at an edge
+    const sa = Number(getSqrtPriceX96AtTick(bottomTick)) / 2 ** 96
+    const sb = Number(getSqrtPriceX96AtTick(topTick)) / 2 ** 96
 
     let amount0 = 0
     let amount1 = 0
 
-    if (tick < bottomTick) {
+    if (sp <= sa) {
       amount0 = liquidity * (sb - sa) / (sa * sb)
-    } else if (tick < topTick) {
-      const price = tickToPrice(tick)
-      const sp = price ** 0.5
-
+    } else if (sp < sb) {
       amount0 = liquidity * (sb - sp) / (sp * sb)
       amount1 = liquidity * (sp - sa)
     } else {
@@ -321,6 +328,11 @@ async function unwrapUniswapV3NFTs({ balances = {}, nftsAndOwners = [], api, own
         case 'blast': nftAddress = '0x434575eaea081b735c985fa9bf63cd7b87e227f9'; break;
         case 'sonic': nftAddress = '0x743e03cceb4af2efa3cc76838f6e8b50b63f184c'; break;
         case 'flare': nftAddress = '0xD9770b1C7A6ccd33C75b5bcB1c0078f46bE46657'; break;
+        case 'hyperliquid': nftAddress = '0x6eDA206207c09e5428F281761DdC0D300851fBC8'; break;
+        case 'unichain': nftAddress = '0x943e6e07a7E8E791dAFC44083e54041D743C46E9'; break;
+        case 'robinhood': nftAddress = '0x73991a25C818Bf1f1128dEAaB1492D45638DE0D3'; break;
+        case 'arc': nftAddress = '0x39654A85A4C05127f5Fd6ED22CAeC077A0fB1377'; break;
+        case 'stable': nftAddress = '0x3BdC3437405f7D801b6036532713fc1F179136a6'; break; // stableswap
         default: throw new Error('missing default uniswap nft address chain: ' + chain)
       }
 
@@ -338,6 +350,9 @@ const factories = {}
 
 const getFactoryKey = (chain, nftAddress) => `${chain}:${nftAddress}`.toLowerCase()
 
+const algebraPositionsABI = 'function positions(uint256) view returns (uint88 nonce, address operator, address token0, address token1, int24 tickLower, int24 tickUpper, uint128 liquidity, uint256 feeGrowthInside0LastX128, uint256 feeGrowthInside1LastX128, uint128 tokensOwed0, uint128 tokensOwed1)';
+const algebraGlobalStateABI = 'function globalState() view returns (uint160 price, int24 tick, uint16 lastFee, uint8 pluginConfig, uint16 communityFee, bool unlocked)';
+
 async function unwrapUniswapV3NFT({
   balances,
   owner,
@@ -346,8 +361,12 @@ async function unwrapUniswapV3NFT({
   api,
   blacklistedTokens = [],
   whitelistedTokens = [],
-  uniV3ExtraConfig = {}
+  uniV3ExtraConfig = {},
+  isAlgebra = false,
 }) {
+  if (!balances) balances = api.getBalances()
+
+
   const chain = api.chain
 
   const blacklistedPools = (uniV3ExtraConfig.blacklistedPools ?? []).map(i => i.toLowerCase())
@@ -359,7 +378,7 @@ async function unwrapUniswapV3NFT({
   let nftIdFetcher = uniV3ExtraConfig.nftIdFetcher ?? nftAddress
 
   const factoryKey = getFactoryKey(chain, nftAddress)
-  if (!factories[factoryKey]) factories[factoryKey] = api.call({ target: nftAddress, abi: wildCreditABI.factory })
+  if (!factories[factoryKey]) factories[factoryKey] = api.call({ target: nftAddress, abi: uniV3ABI.factory })
   let factory = await factories[factoryKey]
 
   if (factory.toLowerCase() === '0xa08ae3d3f4da51c22d3c041e468bdf4c61405aab') factory = '0x71b08f13B3c3aF35aAdEb3949AFEb1ded1016127'
@@ -370,7 +389,7 @@ async function unwrapUniswapV3NFT({
     owners = getUniqueAddresses(owners, chain)
 
     const lengths = await api.multiCall({
-      abi: wildCreditABI.balanceOf,
+      abi: uniV3ABI.balanceOf,
       calls: owners.map((params) => ({ target: nftIdFetcher, params })),
     })
 
@@ -381,14 +400,14 @@ async function unwrapUniswapV3NFT({
     }
 
     positionIds = await api.multiCall({
-      abi: wildCreditABI.tokenOfOwnerByIndex,
+      abi: uniV3ABI.tokenOfOwnerByIndex,
       target: nftIdFetcher,
       calls: positionIDCalls,
     })
   }
 
   const positions = await api.multiCall({
-    abi: wildCreditABI.positions,
+    abi: isAlgebra ? algebraPositionsABI : uniV3ABI.positions,
     target: nftAddress,
     calls: positionIds
   })
@@ -397,14 +416,20 @@ async function unwrapUniswapV3NFT({
   positions.forEach(position => lpInfo[getKey(position)] = position)
   const lpInfoArray = Object.values(lpInfo)
 
-  const poolInfos = await api.multiCall({
-    abi: wildCreditABI.getPool,
-    target: factory,
-    calls: lpInfoArray.map((info) => ({ params: [info.token0, info.token1, info.fee] })),
-  })
+  const poolInfos = isAlgebra
+    ? await api.multiCall({
+      abi: 'function poolByPair(address, address) view returns (address)',
+      target: factory,
+      calls: lpInfoArray.map((info) => ({ params: [info.token0, info.token1] })),
+    })
+    : await api.multiCall({
+      abi: uniV3ABI.getPool,
+      target: factory,
+      calls: lpInfoArray.map((info) => ({ params: [info.token0, info.token1, info.fee] })),
+    })
 
   const slot0 = await api.multiCall({
-    abi: wildCreditABI.slot0,
+    abi: isAlgebra ? algebraGlobalStateABI : uniV3ABI.slot0,
     calls: poolInfos
   })
 
@@ -417,6 +442,7 @@ async function unwrapUniswapV3NFT({
     let { token0, token1, fee } = position
     token0 = token0.toLowerCase()
     token1 = token1.toLowerCase()
+    if (isAlgebra) return `${token0}-${token1}`
     return `${token0}-${token1}-${fee}`
   }
 
@@ -433,8 +459,10 @@ async function unwrapUniswapV3NFT({
     const positionId = position.tokenId ?? position.tokenID ?? position.id
     if (positionId && blacklistedPositionIds.has(String(positionId))) return
 
-    const poolKey = `${token0.toLowerCase()}-${token1.toLowerCase()}-${position.fee}`.toLowerCase()
-    if (blacklistedPools.includes(poolKey)) return
+    if (!isAlgebra) {
+      const poolKey = `${token0.toLowerCase()}-${token1.toLowerCase()}-${position.fee}`.toLowerCase()
+      if (blacklistedPools.includes(poolKey)) return
+    }
 
     let amount0 = 0
     let amount1 = 0
@@ -463,9 +491,10 @@ async function unwrapSlipstreamNFTs({ balances, nftsAndOwners = [], api, owner, 
   if (!nftsAndOwners.length) {
     if (!nftAddress)
       switch (chain) {
-        case 'optimism': nftAddress = '0xbB5DFE1380333CEE4c2EeBd7202c80dE2256AdF4'; break;
+        case 'optimism': nftAddress = ['0x416b433906b1B72FA758e166e239c43d68dC6F29', '0xbB5DFE1380333CEE4c2EeBd7202c80dE2256AdF4']; break;
         case 'base': nftAddress = '0x827922686190790b37229fd06084350e74485b72'; break;
         case 'swellchain': nftAddress = '0x991d5546C4B442B4c5fdc4c8B8b8d131DEB24702'; break;
+        case 'unichain': nftAddress = '0x991d5546C4B442B4c5fdc4c8B8b8d131DEB24702'; break;
         default: throw new Error('missing default uniswap nft address chain: ' + chain)
       }
 
@@ -509,7 +538,61 @@ async function unwrapSlipstreamV2NFTs({ balances, nftsAndOwners = [], api, owner
   return balances
 }
 
-async function getPositionIdsByNftAddress({ api, nftsAndOwners, }) {
+async function unwrapSlipstreamV3NFTs({ balances, nftsAndOwners = [], api, owner, nftAddress, owners, blacklistedTokens = [], whitelistedTokens = [], uniV3ExtraConfig = {} }) {
+  const chain = api.chain
+  if (!nftsAndOwners.length) {
+    if (!nftAddress)
+      switch (chain) {
+        case 'base': nftAddress = '0xe1f8cd9AC4e4A65F54f38a5CdAfCA44f6dD68b53'; break;
+        case 'optimism': nftAddress = '0xf7f8ccce99Ca2896eC75D3A399D152dB96808399'; break;
+        default: throw new Error('missing default slipstream v3 nft address chain: ' + chain)
+      }
+
+    if ((!owners || !owners.length) && owner)
+      owners = [owner]
+    owners = getUniqueAddresses(owners, chain)
+    if (Array.isArray(nftAddress))
+      nftsAndOwners = nftAddress.map(nft => owners.map(o => [nft, o])).flat()
+    else
+      nftsAndOwners = owners.map(o => [nftAddress, o])
+  }
+  const positionIdsByNftAddress = await getPositionIdsByNftAddress({ api, nftsAndOwners, })
+  for (const [nftAddress, positionIds] of Object.entries(positionIdsByNftAddress)) {
+    await unwrapSlipstreamNFT({ balances, positionIds, nftAddress, api, blacklistedTokens, whitelistedTokens, uniV3ExtraConfig, })
+  }
+  return balances
+}
+
+// Aero (MetaDEX) CL NonfungiblePositionManager ("AERO-CL"), same address on every chain it is deployed on.
+// Its positions(), the CLFactory's getPool(token0, token1, int24 tickSpacing) and the pool's slot0() share the
+// Slipstream layout, so unwrapSlipstreamNFT resolves its positions.
+const metadexCLNFTs = {
+  base: '0x4857DB576eE0e45F10525eC59527BfD10beeC60b',
+  optimism: '0x4857DB576eE0e45F10525eC59527BfD10beeC60b',
+  robinhood: '0x4857DB576eE0e45F10525eC59527BfD10beeC60b',
+}
+
+async function unwrapMetadexCLNFTs({ balances, nftsAndOwners = [], api, owner, nftAddress, owners, blacklistedTokens = [], whitelistedTokens = [], uniV3ExtraConfig = {} }) {
+  const chain = api.chain
+  if (!nftsAndOwners.length) {
+    if (!nftAddress) nftAddress = metadexCLNFTs[chain]
+    // no MetadexCL deployment on this chain, so there is nothing to resolve
+    if (!nftAddress) return balances
+
+    if ((!owners || !owners.length) && owner)
+      owners = [owner]
+    owners = getUniqueAddresses(owners, chain)
+    nftsAndOwners = owners.map(o => [nftAddress, o])
+  }
+  // before the position manager is deployed (historical runs) balanceOf has no code to call; count that as no positions
+  const positionIdsByNftAddress = await getPositionIdsByNftAddress({ api, nftsAndOwners, permitFailure: true, })
+  for (const [nftAddress, positionIds] of Object.entries(positionIdsByNftAddress)) {
+    await unwrapSlipstreamNFT({ balances, positionIds, nftAddress, api, blacklistedTokens, whitelistedTokens, uniV3ExtraConfig, })
+  }
+  return balances
+}
+
+async function getPositionIdsByNftAddress({ api, nftsAndOwners, permitFailure = false, }) {
   const ownersByNFT = {}
   nftsAndOwners.forEach(([nftAddress, owner]) => {
     nftAddress = normalizeAddress(nftAddress, api.chain)
@@ -520,7 +603,7 @@ async function getPositionIdsByNftAddress({ api, nftsAndOwners, }) {
   const positionIdsByNftAddress = {}
   for (let [nftAddress, owners] of Object.entries(ownersByNFT)) {
     owners = Array.from(owners)
-    const positionIdBalances = await api.multiCall({ abi: 'erc20:balanceOf', target: nftAddress, calls: owners })
+    const positionIdBalances = await api.multiCall({ abi: 'erc20:balanceOf', target: nftAddress, calls: owners, permitFailure })
     const positionIdCalls = []
     positionIdBalances.forEach((idCount, i) => {
       const count = +idCount
@@ -529,7 +612,7 @@ async function getPositionIdsByNftAddress({ api, nftsAndOwners, }) {
       }
     })
     positionIdsByNftAddress[nftAddress] = await api.multiCall({
-      abi: wildCreditABI.tokenOfOwnerByIndex, target: nftAddress,
+      abi: uniV3ABI.tokenOfOwnerByIndex, target: nftAddress,
       calls: positionIdCalls,
     })
 
@@ -540,7 +623,9 @@ async function getPositionIdsByNftAddress({ api, nftsAndOwners, }) {
   return positionIdsByNftAddress
 }
 
-async function unwrapSlipstreamNFT({ api, balances, owner, positionIds = [], nftAddress, blacklistedTokens = [], whitelistedTokens = [], uniV3ExtraConfig = {}, }) {
+const shadowV3PositionsABI = 'function positions(uint256) view returns (address token0, address token1, int24 tickSpacing, int24 tickLower, int24 tickUpper, uint128 liquidity, uint256 feeGrowthInside0LastX128, uint256 feeGrowthInside1LastX128, uint128 tokensOwed0, uint128 tokensOwed1)';
+
+async function unwrapSlipstreamNFT({ api, balances, owner, positionIds = [], nftAddress, blacklistedTokens = [], whitelistedTokens = [], uniV3ExtraConfig = {}, isShadow = false, }) {
   if (!balances) balances = api.getBalances()
   const chain = api.chain
 
@@ -548,19 +633,31 @@ async function unwrapSlipstreamNFT({ api, balances, owner, positionIds = [], nft
   whitelistedTokens = getUniqueAddresses(whitelistedTokens, chain)
   let nftIdFetcher = uniV3ExtraConfig.nftIdFetcher ?? nftAddress
 
-  const factoryKey = getFactoryKey(chain, nftAddress)
-  if (!factories[factoryKey]) factories[factoryKey] = api.call({ target: nftAddress, abi: wildCreditABI.factory, })
-  let factory = (await factories[factoryKey])
-
   if ((!positionIds || positionIds.length === 0) && owner) {  // if positionIds are not provided and owner address is passed
     const nftPositions = await api.call({ target: nftIdFetcher, params: owner, abi: 'erc20:balanceOf' })
     positionIds = (await api.multiCall({
-      abi: wildCreditABI.tokenOfOwnerByIndex, target: nftIdFetcher,
+      abi: uniV3ABI.tokenOfOwnerByIndex, target: nftIdFetcher,
       calls: Array(Number(nftPositions)).fill(0).map((_, index) => ({ params: [owner, index] })),
     }))
   }
 
-  const positions = (await api.multiCall({ abi: slipstreamNftABI.positions, target: nftAddress, calls: positionIds, }))
+  // nothing to value, so the position manager and its factory are never called
+  if (!positionIds?.length) return balances
+
+  let factory
+  if (isShadow) {
+    const deployer = await api.call({ target: nftAddress, abi: 'address:deployer' })
+    factory = await api.call({ target: deployer, abi: 'address:RamsesV3Factory' })
+  } else {
+    const factoryKey = getFactoryKey(chain, nftAddress)
+    if (!factories[factoryKey]) factories[factoryKey] = api.call({ target: nftAddress, abi: uniV3ABI.factory, })
+    factory = (await factories[factoryKey])
+  }
+
+  const positionsAbi = isShadow ? shadowV3PositionsABI : slipstreamNftABI.positions
+  // positions() reverts for an id that was burned (ids can come from a list that is a little behind the chain):
+  // such a position is skipped instead of failing every other one
+  const positions = (await api.multiCall({ abi: positionsAbi, target: nftAddress, calls: positionIds, permitFailure: true, })).filter(Boolean)
 
   const lpInfo = {}
   positions.forEach(position => lpInfo[getKey(position)] = position)
@@ -624,6 +721,15 @@ const gasTokens = [nullAddress, ADDRESSES.GAS_TOKEN_2, '0xbbbbbbbbbbbbbbbbbbbbbb
   '0x000000000000000000000000000000000000800a', // zksync era gas token
 ]
 const gasTokenSet = new Set(gasTokens)
+// ERC-20 views of the native coin: balanceOf returns the same number as eth_getBalance, so they are
+// read as the native balance and deduped per owner, otherwise listing both counts the coin twice
+const nativeTokenAliases = {
+  polygon: ADDRESSES.polygon.WMATIC_1, // POL (MRC20)
+  celo: ADDRESSES.celo.CELO, // CELO (GoldToken)
+  metis: ADDRESSES.metis.Metis, // METIS
+  arc: ADDRESSES.arc.USDC, // USDC (6 decimals, native is 18)
+  stable: ADDRESSES.xlayer.USDT0, // USDT0 (6 decimals, native is 18)
+}
 /*
 tokensAndOwners [
     [token, owner] - eg ["0xaaa", "0xbbb"]
@@ -636,8 +742,9 @@ async function sumTokens(balances = {}, tokensAndOwners, block, chain = "ethereu
   let ethBalanceInputs = []
 
   tokensAndOwners = tokensAndOwners.filter(i => {
+    if (i[1] === nullAddress) return false  // ignore nullAddress owners, as they are usually used to burn tokens
     const token = normalizeAddress(i[0], chain)
-    if (token !== nullAddress && !gasTokens.includes(token))
+    if (token !== nullAddress && !gasTokens.includes(token) && token !== nativeTokenAliases[chain])
       return true
     ethBalanceInputs.push(i[1])
     return false
@@ -899,6 +1006,9 @@ async function sumTokens2({
   resolveUniV4 = false,
   resolveSlipstream = false,
   resolveSlipstreamV2 = false,
+  resolveSlipstreamV3 = false,
+  resolveMetadexCL = false,
+  resolveStakewiseDeposits = false,
   uniV3WhitelistedTokens = [],
   uniV3nftsAndOwners = [],
   resolveArtBlocks = false,
@@ -908,6 +1018,7 @@ async function sumTokens2({
   fetchCoValentTokens = false,
   tokenConfig = {
     // onlyWhitelisted
+    // onlyUseExistingCache
   },
   sumChunkSize = undefined,
   uniV3ExtraConfig = {
@@ -928,6 +1039,11 @@ async function sumTokens2({
   auraPools = [],
   sumChunkSleep,
 }) {
+
+  if (fetchCoValentTokens && owners.length > 11) {
+    throw new Error('fetchCoValentTokens option is not recommended for more than 10 owners due to rate limits')
+  }
+
   if (api) {
     chain = api.chain ?? chain
     block = api.block ?? block
@@ -1045,6 +1161,12 @@ group by
   if (resolveSlipstreamV2)
     await unwrapSlipstreamV2NFTs({ balances, api, owner, owners, blacklistedTokens, whitelistedTokens: uniV3WhitelistedTokens, nftsAndOwners: uniV3nftsAndOwners, uniV3ExtraConfig, })
 
+  if (resolveSlipstreamV3)
+    await unwrapSlipstreamV3NFTs({ balances, api, owner, owners, blacklistedTokens, whitelistedTokens: uniV3WhitelistedTokens, nftsAndOwners: uniV3nftsAndOwners, uniV3ExtraConfig, })
+
+  if (resolveMetadexCL)
+    await unwrapMetadexCLNFTs({ balances, api, owner, owners, blacklistedTokens, whitelistedTokens: uniV3WhitelistedTokens, nftsAndOwners: uniV3nftsAndOwners, uniV3ExtraConfig, })
+
   blacklistedTokens = blacklistedTokens.map(t => normalizeAddress(t, chain))
   tokensAndOwners = tokensAndOwners.map(([t, o]) => [normalizeAddress(t, chain), o]).filter(([token]) => !blacklistedTokens.includes(token))
   tokensAndOwners = getUniqueToA(tokensAndOwners)
@@ -1061,6 +1183,9 @@ group by
 
   if (resolveIchiVault)
     await unwrapHypervisorVaults({ api })
+
+  if (resolveStakewiseDeposits)
+    await unwrapStakewiseDeposits({ api, owners })
 
 
   if (!skipFixBalances) {
@@ -1124,8 +1249,8 @@ async function unwrapHypervisorVaults({ api, lps }) {
   return api.getBalances()
 }
 
-function sumTokensExport({ balances, tokensAndOwners, tokensAndOwners2, tokens, owner, owners, transformAddress, unwrapAll, resolveLP, blacklistedLPs, blacklistedTokens, skipFixBalances, ownerTokens, resolveUniV3, resolveUniV4, resolveSlipstream, resolveSlipstreamV2, resolveArtBlocks, resolveNFTs, fetchCoValentTokens, logCalls, ...args }) {
-  return async (api) => sumTokens2({ api, balances, tokensAndOwners, tokensAndOwners2, tokens, owner, owners, transformAddress, unwrapAll, resolveLP, blacklistedLPs, blacklistedTokens, skipFixBalances, ownerTokens, resolveUniV3, resolveUniV4, resolveSlipstream, resolveSlipstreamV2, resolveArtBlocks, resolveNFTs, fetchCoValentTokens, ...args, })
+function sumTokensExport({ balances, tokensAndOwners, tokensAndOwners2, tokens, owner, owners, transformAddress, unwrapAll, resolveLP, blacklistedLPs, blacklistedTokens, skipFixBalances, ownerTokens, resolveUniV3, resolveUniV4, resolveSlipstream, resolveSlipstreamV2, resolveSlipstreamV3, resolveArtBlocks, resolveNFTs, fetchCoValentTokens, logCalls, ...args }) {
+  return async (api) => sumTokens2({ api, balances, tokensAndOwners, tokensAndOwners2, tokens, owner, owners, transformAddress, unwrapAll, resolveLP, blacklistedLPs, blacklistedTokens, skipFixBalances, ownerTokens, resolveUniV3, resolveUniV4, resolveSlipstream, resolveSlipstreamV2, resolveSlipstreamV3, resolveArtBlocks, resolveNFTs, fetchCoValentTokens, ...args, })
 }
 
 async function unwrapAuraPool({ api, chain, block, auraPool, owner, balances, isBPool = false, isV2 = true }) {
@@ -1175,7 +1300,7 @@ async function unwrapBalancerToken({ api, chain, block, balancerToken, owner, ba
 
     const underlyingTokens = await api.call({ target: underlyingPool, abi: getCurrentTokens, })
 
-    const tempBalances = await sumTokens2({ owner: underlyingPool, tokens: underlyingTokens, api, })
+    const tempBalances = await sumTokens2({ owner: underlyingPool, tokens: underlyingTokens, api, balances: {}, })
     for (const [token, value] of Object.entries(tempBalances)) {
       const newValue = BigNumber(value * ratio).toFixed(0)
       sdk.util.sumSingleBalance(balances, token, newValue)
@@ -1260,7 +1385,9 @@ function addUniV3LikePosition({ api, token0, token1, liquidity, tickLower, tickU
   api.add(token1, amount1)
 }
 
-async function unwrapSolidlyVeNft({ api, baseToken, veNft, owner, hasTokensOfOwnerAbi = false, isAltAbi = false, lockedAbi, nftIdGetterAbi }) {
+async function unwrapSolidlyVeNft({ api, baseToken, veNft, owner, hasTokensOfOwnerAbi = false, isAltAbi = false, lockedAbi, nftIdGetterAbi, fromBlock }) {
+  // skip blocks before the veNft was deployed
+  if (fromBlock && (await api.getBlock()) < fromBlock) return
   let tokenIds
   const _lockedAbi = lockedAbi || (hasTokensOfOwnerAbi || isAltAbi ? SOLIDLY_VE_NFT_ABI.lockedSimple : SOLIDLY_VE_NFT_ABI.locked)
   const _nftIdGetterAbi = nftIdGetterAbi || (isAltAbi ? SOLIDLY_VE_NFT_ABI.tokenOfOwnerByIndex : SOLIDLY_VE_NFT_ABI.ownerToNFTokenIdList)
@@ -1274,10 +1401,53 @@ async function unwrapSolidlyVeNft({ api, baseToken, veNft, owner, hasTokensOfOwn
   bals.forEach(i => api.add(baseToken, i.amount))
 }
 
+async function unwrapStakewiseDeposits({ api, owners = [], vault = '0xAC0F906E433d58FA868F936E8A43230473652885' }) {
+  const shares = await api.multiCall({ abi: 'function getShares(address) view returns (uint256)', calls: owners, target: vault })
+  const assets = await api.multiCall({ abi: 'function convertToAssets(uint256) view returns (uint256)', calls: shares, target: vault })
+  assets.forEach(a => api.add(nullAddress, a))
+}
+
+const DOLOMITE_MARGIN = {
+  ethereum: '0x003Ca23Fd5F0ca87D01F6eC6CD14A8AE60c2b97D',
+  arbitrum: '0x6Bd780E7fDf01D77e4d475c821f1e7AE05409072',
+  berachain: '0x003Ca23Fd5F0ca87D01F6eC6CD14A8AE60c2b97D',
+  mantle: '0x003Ca23Fd5F0ca87D01F6eC6CD14A8AE60c2b97D',
+  polygon_zkevm: '0x003Ca23Fd5F0ca87D01F6eC6CD14A8AE60c2b97D',
+  xlayer: '0x003Ca23Fd5F0ca87D01F6eC6CD14A8AE60c2b97D',
+}
+
+const DOLOMITE_GET_ACCOUNT_BALANCES_ABI = 'function getAccountBalances((address owner, uint256 number) account) view returns (uint256[], address[], (bool sign, uint128 value)[], (bool sign, uint256 value)[])'
+
+// unwraps dolomite deposits, pass either `accounts` (list of [owner, accountNumber]) or `owner`/`owners` with a shared `accountNumber`
+async function unwrapDolomiteDeposits({ api, accounts = [], owner, owners = [], accountNumber = 0, dolomiteMargin, onlyPositive = true, }) {
+  const margin = dolomiteMargin ?? DOLOMITE_MARGIN[api.chain]
+  if (!margin) throw new Error('unwrapDolomiteDeposits: missing dolomiteMargin for chain ' + api.chain)
+  if (owner) owners = [...owners, owner]
+  accounts = [...accounts, ...owners.map(i => [i, accountNumber])]
+
+  const res = await api.multiCall({
+    abi: DOLOMITE_GET_ACCOUNT_BALANCES_ABI,
+    target: margin,
+    calls: accounts.map(([owner, number]) => ({ params: [[owner, number]] })),
+  })
+
+  res.forEach(({ [1]: tokens, [3]: weis }) => {
+    tokens.forEach((token, i) => {
+      const { sign, value } = weis[i]
+      if (onlyPositive && !sign) return  // negative balance = borrow
+      api.add(token, sign ? value : -value)
+    })
+  })
+  return api.getBalances()
+}
+
 module.exports = {
   PANCAKE_NFT_ADDRESS,
+  unwrapDolomiteDeposits,
   unwrapUniswapLPs,
   unwrapSlipstreamNFT,
+  unwrapMetadexCLNFTs,
+  unwrapUniswapV3NFT,
   sumTokens,
   genericUnwrapCvx,
   unwrapLPsAuto,
@@ -1294,3 +1464,4 @@ module.exports = {
   unwrapHypervisorVaults,
   unwrapUniswapV4NFTs,
 }
+

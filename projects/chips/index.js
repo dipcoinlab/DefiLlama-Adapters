@@ -2,7 +2,7 @@ const { fetchLocal, mkMeta } = require("../helper/pact");
 
 const contract = "n_e98a056e3e14203e6ec18fada427334b21b667d8.chips";
 const chainId = "2";
-const network = `https://api.chainweb.com/chainweb/0.0/mainnet01/chain/${chainId}/pact`;
+const network = `https://api.chainweb-community.org/chainweb/0.0/mainnet01/chain/${chainId}/pact`;
 const GAS_PRICE = 0.00000001;
 const creationTime = () => Math.floor(Date.now() / 1000) - 10;
 

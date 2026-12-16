@@ -1,11 +1,14 @@
 
-const abi = require("./abi.js") 
+const abi = {
+  filetFVMAbi: "function minePoolMap(uint256) view returns (tuple(address tokenAddress, uint256 expireType, uint256 actionType, uint256 canSell, address[] minerList, uint256 stakingPrice, uint256 tokenRate, uint256 FILRate, uint256 tokenPrecision, uint256 miniPurchaseAmount, uint256 hasSoldOutToken) mPool, bool isEntity)",
+  filetBSCAbi: "function minePoolMap(uint256) view returns (tuple(address tokenInterface, address tokenAddress, uint256 expireType, uint256 actionType, tuple(uint256 canSell, uint256 canNotSell) maxMiningPower, address earlyRedeemFundAccount, address redeemFundAccount, address minerAccount, uint256 stakingPrice, uint256 tokenRate, uint256 FILRate, uint256 tokenPrecision, address recievePaymentAccount, uint256 miniPurchaseAmount, uint256 hasSoldOutToken, uint256 lockInterval, uint256[] poolThredhold, uint256[] serviceFeePercent) mPool, bool isEntity)",
+  FiletBSCCurrentAbi: "function minePoolMap(uint256) view returns (tuple(address tokenInterface, address tokenAddress, uint256 expireType, uint256 actionType, tuple(uint256 canSell, uint256 canNotSell) maxMiningPower, address earlyRedeemFundAccount, address redeemFundAccount, address profitFundAccount, address minerAccount, uint256 stakingPrice, uint256 tokenRate, uint256 FILRate, uint256 tokenPrecision, address recievePaymentAccount, uint256 miniPurchaseAmount, uint256 maxPurchaseAmount, uint256 hasSoldOutToken, uint256 lockInterval, uint256[] poolThredhold, uint256[] serviceFeePercent, uint256 lendhubExtraRatio) mPool, bool isEntity)",
+}
 const { fetchURL } = require('../helper/utils')
 
 
-const BigNumber = require("bignumber.js")
 const { nullAddress } = require("../helper/tokenMapping");
-const { get } = require("../helper/http");
+const { getConfig } = require("../helper/cache");
 
 //bsc staking con
 const filetStakingCon_BSC = "0x9c821defD3BBb07C5c786C3bB039051364Fa6F39";
@@ -28,7 +31,7 @@ const { sumTokens2 } = require('../helper/unwrapLPs')
 
 
 const getMinersList = async () => {
-  const resp = await get(minerList)
+  const resp = await getConfig('filet/miner-list', minerList)
   return resp.data.map(({minerId}) => {
 
       let bytes = Buffer.alloc(20);
@@ -40,25 +43,32 @@ const getMinersList = async () => {
 
 // 
 
+const FIL_BSC = "0x0D8Ce2A99Bb6e3B7Db580eD848240e4a0F9aE153"
+
+// heco and mixin have no on-chain source here, so they still come from the Filet API (down with 502 since 2026-12).
+// hecoTvl / mixinTvl / bscTvl are USD values, not FIL amounts: the published bsc and mixin figures moved together with
+// the FIL price for a year, and bscTvl matched the FIL held by the BSC staking contracts times the FIL price.
+// When the API is down these two legs count nothing, so the on-chain legs keep updating.
+let apiTvl
+async function getApiTvl(field) {
+  if (!apiTvl) apiTvl = fetchURL(filetAPI).then(r => r.data.data).catch(e => {
+    console.error(`filet: ${filetAPI} failed, heco and mixin are not counted: ${e.message}`)
+    return {}
+  })
+  return +((await apiTvl)[field] ?? 0)
+}
+
 module.exports = {
   timetravel: false,
+  misrepresentedTokens: true,
   heco: {
-    tvl: async () => {
-        const tvlData = await fetchURL(filetAPI)
-        return {
-          ["filecoin"]: new BigNumber(tvlData.data.data.hecoTvl),
-        }
-      }
+    tvl: async (api) => {
+      api.addUSDValue(await getApiTvl('hecoTvl'))
+    }
   },
   bsc: {
-    tvl: async () => {
-
-        const tvlData = await fetchURL(filetAPI)
-        return {
-          ["filecoin"]: new BigNumber(tvlData.data.data.bscTvl),
-        }
-      
-      }
+    // FIL staked in the fixed-term and flexible staking contracts (the fixed-term pools' hasSoldOutToken add up to its FIL balance)
+    tvl: (api) => sumTokens2({ api, owners: [filetStakingCon_BSC, filetStakingConFlexible_BSC], tokens: [FIL_BSC] }),
   },
   filecoin: {
     tvl: async (api) => {
@@ -79,10 +89,7 @@ module.exports = {
   },
   mixin: {
     tvl: async (api) => {
-      const tvlData = await fetchURL(filetAPI)
-      return {
-        ["filecoin"]: new BigNumber(tvlData.data.data.mixinTvl),
-      }
+      api.addUSDValue(await getApiTvl('mixinTvl'))
     }
   }
 }

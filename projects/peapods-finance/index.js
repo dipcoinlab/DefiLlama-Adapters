@@ -35,8 +35,26 @@ async function discoverLendingPairs (api) {
 }
 
 
+const balancesCache = {}
+
 const getTvl = async (api, isStaking) => {
-  const { indexManagerV2, indexManagerV3, leverageManager, peasToken } = config[api.chain];
+  const { peasToken } = config[api.chain];
+  // tvl and staking are the same balances split on the PEAS token, so fetch them once per run
+  const key = `${api.chain}-${api.block}-${api.timestamp}`
+  const useCache = api.block || api.timestamp
+  if (useCache && balancesCache[key]) api.addBalances(await balancesCache[key])
+  else {
+    const promise = fetchBalances(api)
+    if (useCache) balancesCache[key] = promise
+    await promise.catch(e => { delete balancesCache[key]; throw e })
+  }
+  Object.keys(api.getBalances())
+    .filter(token => new RegExp(peasToken, 'i').test(token) !== isStaking)
+    .forEach(t => api.removeTokenBalance(t));
+};
+
+const fetchBalances = async (api) => {
+  const { indexManagerV2, indexManagerV3, leverageManager } = config[api.chain];
   const ownerTokens = [];
   let indexesV3 = [];
   let indexesV2 = [];
@@ -89,9 +107,7 @@ const getTvl = async (api, isStaking) => {
 
   await sumTokens2({ api, ownerTokens, blacklistedTokens: [...indexesV2,...indexesV3, '0xc31389794ffac23331e0d9f611b7953f90aa5fdc'], resolveLP: true });
   [...indexesV2, ...indexesV3].forEach(t => api.removeTokenBalance(t));
-  Object.keys(api.getBalances())
-    .filter(token => new RegExp(peasToken, 'i').test(token) !== isStaking)
-    .forEach(t => api.removeTokenBalance(t));
+  return { ...api.getBalances() }
 };
 
 
@@ -111,7 +127,7 @@ const borrowed = async (api) => {
 
 module.exports = {
   methodology: "Aggregates TVL in all Peapods Finance indexes created",
-  hallmarks: [[1710444951, "Arbitrum launch"],[1715151225, "Base launch"],[1715214483, "Mode launch"],[1738958400, "LVF launch"],[1742269792, "Sonic launch"],[1744292339, "Berachain launch"]],
+  hallmarks: [['2024-03-14', "Arbitrum launch"],['2024-05-08', "Base launch"],['2024-05-09', "Mode launch"],['2025-02-07', "LVF launch"],['2025-03-18', "Sonic launch"],['2025-04-10', "Berachain launch"]],
 };
 
 Object.keys(config).forEach(chain => {
